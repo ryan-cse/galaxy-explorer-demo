@@ -1,22 +1,110 @@
 name: mabl change validation (pull request)
 
+# Blocks a pull request until mabl's pull_request stage passes on that PR's own build.
+#   1. Wait until preview.yml has published this head at /preview/.
+#   2. Ask mabl to validate the pull_request stage for exactly that head.
+#   3. Poll mabl's gate and fail this job unless it is "ready".
+# The action can't await a pull_request stage itself (await is merge_group and revisions only),
+# so step 3 reads POST /changeValidation/status as the action does for revisions.
+# Make the "mabl pull_request gate" check required on main, or nothing is blocked.
+
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: mabl-pr-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
-  mabl:
-    uses: mablhq/change-validation-action/.github/workflows/pull-request.yml@v1
-    with:
-      stage: pull_request
-      workspace-id: rafVMAVBi1JisbmsIGezOQ-w
-      comment: true
-      # The default 15-minute window ends before mabl finishes analyzing this app.
-      comment-wait-minutes: 40
-      timeout-minutes: 45
-    secrets:
-      # Command Line Interface key; the CI/CD integration key in MABL_API_KEY is refused.
-      mabl-api-key: ${{ secrets.MABL_CV_API_KEY }}
+  gate:
+    name: mabl pull_request gate
+    # Forks and Dependabot get no repository secrets.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
     permissions:
       contents: read
       pull-requests: write
+    env:
+      WORKSPACE_ID: rafVMAVBi1JisbmsIGezOQ-w
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      # preview.yml deploys only these branches, and writes the deployed commit into
+      # deploy-manifest.txt at the site root. A later deploy (another branch or main)
+      # overwrites /preview/, so the manifest must name this head.
+      - name: Wait for /preview/ to serve this head
+        shell: bash
+        run: |
+          case "$HEAD_REF" in
+            ci/*|feature/*|preview/*) ;;
+            *) echo "::error title=No preview build::Only ci/*, feature/* and preview/* branches deploy to /preview/. Rename the branch to get a mabl verdict."
+               exit 1 ;;
+          esac
+          deadline=$(( $(date +%s) + 20 * 60 ))
+          manifest="https://ryan-cse.github.io/galaxy-explorer-demo/deploy-manifest.txt"
+          until curl -sf "${manifest}?t=$(date +%s)" | grep -qE "^commit:[[:space:]]+${HEAD_SHA}[[:space:]]*$"; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error title=Preview not deployed::/preview/ did not serve ${HEAD_SHA} within 20 minutes. Check the preview.yml run for this push."
+              exit 1
+            fi
+            sleep 20
+          done
+          echo "/preview/ is serving ${HEAD_SHA}"
+
+      - name: Request the pull_request stage
+        id: send
+        uses: mablhq/change-validation-action@v1
+        with:
+          mabl-api-key: ${{ secrets.MABL_CV_API_KEY }}
+          workspace-id: ${{ env.WORKSPACE_ID }}
+          stage: pull_request
+          expected-head-sha: ${{ github.event.pull_request.head.sha }}
+          comment: true
+          # The comment stops waiting once every check finishes; this is only the ceiling.
+          comment-wait-minutes: 30
+
+      - name: Enforce the gate
+        shell: bash
+        env:
+          MABL_KEY: ${{ secrets.MABL_CV_API_KEY }}
+          OUTCOME: ${{ steps.send.outputs.outcome }}
+        run: |
+          case "$OUTCOME" in
+            accepted|duplicate) ;;
+            *) echo "::error title=Not validated::mabl did not take the stage request (outcome: ${OUTCOME:-none})."
+               exit 1 ;;
+          esac
+          body=$(jq -n \
+            --arg ws "$WORKSPACE_ID" \
+            --arg ref "github.com/${GITHUB_REPOSITORY,,}#${PR_NUMBER}" \
+            --arg sha "$HEAD_SHA" \
+            '{workspace_id: $ws,
+              reference: {type: "pull_request", id: $ref},
+              stages: [{stage: "pull_request", head_sha: $sha}],
+              trusted_providers: "caller"}')
+          deadline=$(( $(date +%s) + 30 * 60 ))
+          while :; do
+            resp=$(curl -sS -u "${MABL_KEY}:" -H 'content-type: application/json' -H 'accept: application/json' \
+              -X POST https://api.mabl.com/changeValidation/status -d "$body" || true)
+            entry=$(jq -c '.stages[]? | select(.stage == "pull_request")' <<<"$resp" 2>/dev/null || true)
+            gate=$(jq -r '.gate // empty' <<<"$entry" 2>/dev/null || true)
+            replaced=$(jq -r '.head_replaced // false' <<<"$entry" 2>/dev/null || true)
+            if [ "$replaced" = "true" ]; then
+              echo "::error title=Head replaced::A newer push replaced ${HEAD_SHA}; its own run gates it."
+              exit 1
+            fi
+            case "$gate" in
+              ready) echo "mabl gate: ready"; exit 0 ;;
+              fail)  echo "::error title=mabl gate failed::pull_request stage failed for ${HEAD_SHA}. See the mabl comment on this PR."
+                     jq . <<<"$entry"
+                     exit 1 ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error title=mabl gate timed out::No verdict within 30 minutes (last gate: ${gate:-none})."
+              exit 1
+            fi
+            sleep 20
+          done
