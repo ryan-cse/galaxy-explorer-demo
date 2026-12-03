@@ -6,6 +6,8 @@ version: 1
 suites:
   smoke:
     plan_labels: [ci]
+  pr-smoke:
+    plan_labels: [pr-preview]
 
 impacted:
   exclude:
@@ -19,11 +21,19 @@ applications:
       url: 'https://ryan-cse.github.io/galaxy-explorer-demo/?demo=true'
       environment: 'SBwvwlmXrn7ZCgRui1wcBQ-e'
     stages:
-      # No per-PR preview: list impacted tests for the reviewer without running them.
+      # Each pull request, against its own build at /preview/, before merge.
+      # mabl-change-validation-pr.yml waits for that build and fails the PR on a failed gate.
       pull_request:
+        target:
+          url: 'https://ryan-cse.github.io/galaxy-explorer-demo/preview/?demo=true'
+          environment: 'llEhmkAVRc4xxtPKjpZfzw-e'
         checks:
+          - kind: suite
+            suite: pr-smoke
+            must_pass: true
           - kind: impacted
-            run: false
+            must_pass: true
+            waiver: {label: skip-impacted-tests}
       # After main deploys to Pages. Revision scope keeps PR status from waiting on it.
       staging:
         scope: revision
