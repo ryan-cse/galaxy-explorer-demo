@@ -1,12 +1,12 @@
-name: CI — unit tests → deploy → mabl E2E → report
+name: CI — unit tests → deploy → mabl post-deploy check → report
 
 # Agentic quality pipeline for Galaxy Explorer.
-#   1. unit-test : Claude-authored Vitest suite (dev-QA layer) — gates everything
-#   2. deploy    : publish the static site to GitHub Pages (official actions)
-#   3. e2e       : mabl deployment event via the official run-mabl-tests Action
-#                  (independent verification layer; results appear as a PR check
-#                   when the mabl bot GitHub app is installed)
-#   4. report    : on mabl failure, file a Jira bug (SUP) + Slack alert
+#   1. unit-test         : Claude-authored Vitest suite (dev-QA layer) — gates everything
+#   2. deploy            : publish the static site to GitHub Pages (official actions)
+#   3. change-validation : mabl post-deploy check (`staging` stage, commit status
+#                          `mabl-staging`). The merge gate itself runs on the PR, in
+#                          mabl-change-validation-pr.yml.
+#   4. report            : on a failed post-deploy check, file a Jira bug (SUP) + Slack alert
 #
 # See docs/MABL-AGENTIC-CICD-SETUP.md for the full setup guide + manual steps.
 
@@ -169,33 +169,11 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@v4
 
-  # ── 3. mabl E2E (independent verification layer) ──────────────────
-  #     Official Action triggers a mabl deployment event and polls to completion.
-  #     Auto-passes github.sha → enables the mabl PR check (via mabl bot app).
-  #     A plan only runs if it matches app/env + the "ci" label (CASE-SENSITIVE),
-  #     is active, has ≥1 test enabled, AND has the deployment trigger toggled ON.
-  e2e:
-    needs: deploy
-    runs-on: ubuntu-latest
-    steps:
-      # NOTE: confirm exact input names against the marketplace README:
-      # https://github.com/marketplace/actions/run-mabl-tests
-      - name: Run mabl tests
-        uses: mablhq/github-run-tests-action@v1.16
-        env:
-          MABL_API_KEY: ${{ secrets.MABL_API_KEY }}   # MUST be a "CI/CD integration" key type
-        with:
-          application-id: ${{ secrets.MABL_APPLICATION_ID }}
-          environment-id: ${{ secrets.MABL_ENVIRONMENT_ID }}
-          plan-labels: ci
-          app-url: https://ryan-cse.github.io/galaxy-explorer-demo/?demo=true
-          # browser-types: chrome            # optional override
-          # continue-on-failure: false       # default: fail the job (and PR check) on any test failure
-
-  # ── 3b. mabl change validation: gate the deployed commit ──────────
-  #     Runs the `staging` stage (scope: revision) from .mabl/policy.yaml and
-  #     publishes commit status `mabl-staging`. Overlaps with e2e: both run
-  #     the `ci` plan.
+  # ── 3. mabl change validation: post-deploy check ─────────────────
+  #     Runs the `staging` stage (scope: revision) from .mabl/policy.yaml, which
+  #     runs the `ci` plan against the live site, and publishes commit status
+  #     `mabl-staging`. It replaces the old run-mabl-tests e2e job, which ran the
+  #     same plan a second time.
   change-validation:
     needs: deploy
     uses: mablhq/change-validation-action/.github/workflows/deployed-commit.yml@v1
@@ -212,28 +190,25 @@ jobs:
       statuses: write
 
   # ── 4. Report failures → Jira (SUP) + Slack ───────────────────────
-  #     Only runs when the mabl E2E job failed. Demo tickets are clearly
-  #     marked and land in the Damien-approved SUP project.
+  #     Only runs when the post-deploy check did not publish success. Demo tickets
+  #     are clearly marked and land in the Damien-approved SUP project.
   report-failure:
-    needs: e2e
-    # NOT a bare failure() — that is true when ANY earlier job failed, so a unit-gate
-    # failure (which skips e2e entirely) filed a ticket blaming mabl for a stage
-    # that never ran. Gate on the e2e job's own result instead.
+    needs: change-validation
+    # The awaited job stays green when the gate fails (its step continues on error),
+    # so read the published status, not the job result. Skipped means an earlier job
+    # failed and mabl never ran, so there is nothing to blame mabl for.
     #
-    # always() is REQUIRED here and is not redundant. A job with `needs:` carries an
-    # implicit success() on that dependency, and a custom `if:` does NOT replace it
-    # unless the expression calls one of the status functions. Without always() this
-    # job is skipped precisely when e2e fails — i.e. it never ran, ever. Confirmed on
-    # run 34870513446 (2026-09-14): e2e failed, report-failure was skipped.
-    if: ${{ always() && needs.e2e.result == 'failure' }}
+    # always() is REQUIRED: without a status function the implicit success() on
+    # `needs` would skip this job whenever change-validation itself failed.
+    if: ${{ always() && needs.change-validation.result != 'skipped' && needs.change-validation.outputs.status != 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Create Jira issue (SUP)
         run: |
           AUTH=$(echo -n "${{ secrets.JIRA_EMAIL }}:${{ secrets.JIRA_API_TOKEN }}" | base64 -w 0)
           SHA_SHORT=$(echo '${{ github.sha }}' | cut -c1-8)
-          SUMMARY="[Galaxy Explorer DEMO] mabl E2E failure @ ${SHA_SHORT}"
-          BODY="Automated mabl E2E suite failed after deploying to GitHub Pages.\n\n*Commit:* ${{ github.sha }}\n*Branch:* ${{ github.ref_name }}\n*Actor:* ${{ github.actor }}\n*Workflow run:* ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\n\n*Failing tests:* see the mabl results linked from the workflow run above. Do not assume a flow — read the run."
+          SUMMARY="[Galaxy Explorer DEMO] mabl post-deploy check failure @ ${SHA_SHORT}"
+          BODY="The mabl post-deploy check (commit status mabl-staging: ${{ needs.change-validation.outputs.status }}) did not pass after deploying to GitHub Pages.\n\n*Commit:* ${{ github.sha }}\n*Branch:* ${{ github.ref_name }}\n*Actor:* ${{ github.actor }}\n*Workflow run:* ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\n\n*Failing tests:* see the mabl results linked from the workflow run above. Do not assume a flow — read the run."
           curl -sf -X POST \
             "${{ secrets.JIRA_BASE_URL }}/rest/api/3/issue" \
             -H "Authorization: Basic $AUTH" \
@@ -261,7 +236,7 @@ jobs:
           curl -sf -X POST "$SLACK_WEBHOOK_URL" \
             -H 'Content-Type: application/json' \
             -d '{
-              "text": ":x: *Galaxy Explorer — mabl E2E failure* (`'"$SHA_SHORT"'`)",
+              "text": ":x: *Galaxy Explorer — mabl post-deploy check failure* (`'"$SHA_SHORT"'`)",
               "attachments": [{
                 "color": "danger",
                 "fields": [
